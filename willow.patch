@@ -1,0 +1,433 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 43377a3ac..da5128990 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -225,4 +225,5 @@ source "drivers/sensors/Kconfig"
+ 
+ source "drivers/esoc/Kconfig"
+ 
++source "drivers/kernelsu/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 4a067525b..d9d5779bf 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -191,3 +191,5 @@ obj-$(CONFIG_ESOC)              += esoc/
+ # GNSS driver
+ obj-$(CONFIG_GNSS_SIRF)		+= gnsssirf/
+ obj-$(CONFIG_GNSS)		+= gnss/
++
++obj-$(CONFIG_KSU) += kernelsu/
+diff --git a/drivers/clk/qcom/gpucc-trinket.c b/drivers/clk/qcom/gpucc-trinket.c
+index e07d4a9e3..4c88e2fb2 100644
+--- a/drivers/clk/qcom/gpucc-trinket.c
++++ b/drivers/clk/qcom/gpucc-trinket.c
+@@ -195,6 +195,7 @@ static const struct freq_tbl ftbl_gpu_cc_gx_gfx3d_clk_src[] = {
+ 	F(820000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
+ 	F(900000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
+ 	F(950000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
++	F(979200000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
+ 	{ }
+ };
+ 
+@@ -220,7 +221,7 @@ static struct clk_rcg2 gpu_cc_gx_gfx3d_clk_src = {
+ 			[VDD_NOMINAL] = 745000000,
+ 			[VDD_NOMINAL_L1] = 820000000,
+ 			[VDD_HIGH] = 900000000,
+-			[VDD_HIGH_L1] = 950000000},
++			[VDD_HIGH_L1] = 979200000},
+ 	},
+ };
+ 
+diff --git a/drivers/gpu/msm/kgsl_pwrctrl.c b/drivers/gpu/msm/kgsl_pwrctrl.c
+index 54d56ddbe..5fdd5c5ad 100644
+--- a/drivers/gpu/msm/kgsl_pwrctrl.c
++++ b/drivers/gpu/msm/kgsl_pwrctrl.c
+@@ -36,6 +36,9 @@
+ #define KGSL_PWRFLAGS_IRQ_ON   3
+ #define KGSL_PWRFLAGS_NAP_OFF  5
+ 
++#define WILLOW_GPU_STOCK_HZ 950000000U
++#define WILLOW_GPU_OC_HZ    979200000U
++
+ #define UPDATE_BUSY_VAL		1000000
+ 
+ /* Number of jiffies for a full thermal cycle */
+@@ -264,7 +267,8 @@ int kgsl_clk_set_rate(struct kgsl_device *device,
+ 	else
+ 		/* Linux clock driver scales GPU freq */
+ 		ret = kgsl_pwrctrl_clk_set_rate(pwr->grp_clks[0],
+-			pl->gpu_freq, clocks[0]);
++			pwr->willow_gpu_oc && !pwrlevel ? WILLOW_GPU_OC_HZ : pl->gpu_freq,
++			clocks[0]);
+ 
+ 	if (ret)
+ 		KGSL_PWR_ERR(device, "GPU clk freq set failure: %d\n", ret);
+@@ -933,6 +937,8 @@ static ssize_t kgsl_pwrctrl_gpuclk_show(struct device *dev,
+ 	if (device == NULL)
+ 		return 0;
+ 	pwr = &device->pwrctrl;
++	if (READ_ONCE(pwr->willow_gpu_oc) && !READ_ONCE(pwr->active_pwrlevel))
++		return scnprintf(buf, PAGE_SIZE, "%lu\n", clk_get_rate(pwr->grp_clks[0]));
+ 	return snprintf(buf, PAGE_SIZE, "%ld\n", kgsl_pwrctrl_active_freq(pwr));
+ }
+ 
+@@ -1563,6 +1569,54 @@ static ssize_t kgsl_pwrctrl_pwrscale_show(struct device *dev,
+ 	return snprintf(buf, PAGE_SIZE, "%u\n", psc->enabled);
+ }
+ 
++/* Keep the original governor and cooling table indices. Only the top
++ * hardware clock changes when the owner explicitly enables overclocking.
++ */
++static ssize_t gpu_oc_show(struct device *dev, struct device_attribute *attr,
++                           char *buf)
++{
++	struct kgsl_device *device = kgsl_device_from_dev(dev);
++
++	if (!device)
++		return -ENODEV;
++	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(device->pwrctrl.willow_gpu_oc));
++}
++
++static ssize_t gpu_oc_store(struct device *dev, struct device_attribute *attr,
++                            const char *buf, size_t count)
++{
++	struct kgsl_device *device = kgsl_device_from_dev(dev);
++	struct kgsl_pwrctrl *pwr;
++	bool enable, previous;
++	int ret = kstrtobool(buf, &enable);
++
++	if (ret)
++		return ret;
++	if (!device)
++		return -ENODEV;
++	pwr = &device->pwrctrl;
++	mutex_lock(&device->mutex);
++	if (gmu_core_gpmu_isenabled(device) || !pwr->grp_clks[0] ||
++	    abs((long)pwr->pwrlevels[0].gpu_freq - WILLOW_GPU_STOCK_HZ) > 10000 ||
++	    abs(clk_round_rate(pwr->grp_clks[0], WILLOW_GPU_OC_HZ) - (long)WILLOW_GPU_OC_HZ) > 10000) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	previous = pwr->willow_gpu_oc;
++	pwr->willow_gpu_oc = enable;
++	if (previous != enable && pwr->active_pwrlevel == 0 &&
++	    (test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags) ||
++	     device->state == KGSL_STATE_NAP)) {
++		ret = kgsl_clk_set_rate(device, 0);
++		if (ret)
++			pwr->willow_gpu_oc = previous;
++	}
++out:
++	mutex_unlock(&device->mutex);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR(gpu_oc, 0600, gpu_oc_show, gpu_oc_store);
++
+ static DEVICE_ATTR(temp, 0444, kgsl_pwrctrl_temp_show, NULL);
+ static DEVICE_ATTR(gpuclk, 0644, kgsl_pwrctrl_gpuclk_show,
+ 	kgsl_pwrctrl_gpuclk_store);
+@@ -1631,6 +1685,7 @@ static DEVICE_ATTR(pwrscale, 0644,
+ 
+ static const struct attribute *pwrctrl_attr_list[] = {
+ 	&dev_attr_gpuclk.attr,
++	&dev_attr_gpu_oc.attr,
+ 	&dev_attr_max_gpuclk.attr,
+ 	&dev_attr_idle_timer.attr,
+ 	&dev_attr_gpubusy.attr,
+diff --git a/drivers/gpu/msm/kgsl_pwrctrl.h b/drivers/gpu/msm/kgsl_pwrctrl.h
+index 526fa2acc..2f629a4c5 100644
+--- a/drivers/gpu/msm/kgsl_pwrctrl.h
++++ b/drivers/gpu/msm/kgsl_pwrctrl.h
+@@ -184,6 +184,7 @@ struct kgsl_regulator {
+  */
+ 
+ struct kgsl_pwrctrl {
++	bool willow_gpu_oc;
+ 	int interrupt_num;
+ 	struct clk *grp_clks[KGSL_MAX_CLKS];
+ 	struct clk *gpu_bimc_int_clk;
+diff --git a/drivers/input/input.c b/drivers/input/input.c
+index 85e9c9649..bc6fa610e 100644
+--- a/drivers/input/input.c
++++ b/drivers/input/input.c
+@@ -377,11 +377,19 @@ static int input_get_disposition(struct input_dev *dev,
+ 	return disposition;
+ }
+ 
++#ifdef CONFIG_KSU
++extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
++#endif
++
+ static void input_handle_event(struct input_dev *dev,
+ 			       unsigned int type, unsigned int code, int value)
+ {
+ 	int disposition = input_get_disposition(dev, type, code, &value);
+ 
++#ifdef CONFIG_KSU
++	ksu_handle_input_handle_event(&type, &code, &value);
++#endif
++
+ 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)
+ 		add_input_randomness(type, code, value);
+ 
+diff --git a/fs/devpts/inode.c b/fs/devpts/inode.c
+index 32f6f1c68..7fdf9e439 100644
+--- a/fs/devpts/inode.c
++++ b/fs/devpts/inode.c
+@@ -608,8 +608,14 @@ struct dentry *devpts_pty_new(struct pts_fs_info *fsi, int index, void *priv)
+  *
+  * Returns whatever was passed as priv in devpts_pty_new for a given inode.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_devpts(struct inode*);
++#endif
+ void *devpts_get_priv(struct dentry *dentry)
+ {
++#ifdef CONFIG_KSU
++	ksu_handle_devpts(dentry->d_inode);
++#endif
+ 	if (dentry->d_sb->s_magic != DEVPTS_SUPER_MAGIC)
+ 		return NULL;
+ 	return dentry->d_fsdata;
+diff --git a/fs/exec.c b/fs/exec.c
+index 3772c60aa..271a26576 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1880,11 +1880,19 @@ static int __do_execve_file(int fd, struct filename *filename,
+ 	return retval;
+ }
+ 
++#ifdef CONFIG_KSU
++extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
++			       void *envp, int *flags);
++#endif
++
+ static int do_execveat_common(int fd, struct filename *filename,
+ 			      struct user_arg_ptr argv,
+ 			      struct user_arg_ptr envp,
+ 			      int flags)
+ {
++#ifdef CONFIG_KSU
++	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
++#endif
+ 	return __do_execve_file(fd, filename, argv, envp, flags, NULL);
+ }
+ 
+diff --git a/fs/namespace.c b/fs/namespace.c
+index d772fe46e..45ffd689c 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -1739,6 +1739,46 @@ static inline bool may_mandlock(void)
+ }
+ #endif
+ 
++#ifdef CONFIG_KSU
++static inline bool path_mounted(const struct path *path)
++{
++	return path->mnt->mnt_root == path->dentry;
++}
++
++static int can_umount(const struct path *path, int flags)
++{
++	struct mount *mnt = real_mount(path->mnt);
++
++	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
++		return -EINVAL;
++	if (!may_mount())
++		return -EPERM;
++	if (path->dentry != path->mnt->mnt_root)
++		return -EINVAL;
++	if (!check_mnt(mnt))
++		return -EINVAL;
++	if (mnt->mnt.mnt_flags & MNT_LOCKED)
++		return -EINVAL;
++	if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	return 0;
++}
++
++int path_umount(struct path *path, int flags)
++{
++	struct mount *mnt = real_mount(path->mnt);
++	int ret;
++
++	ret = can_umount(path, flags);
++	if (!ret)
++		ret = do_umount(mnt, flags);
++
++	dput(path->dentry);
++	mntput_no_expire(mnt);
++	return ret;
++}
++#endif
++
+ /*
+  * Now umount can handle mount points as well as block devices.
+  * This is important for filesystems which use unnamed block devices.
+diff --git a/fs/open.c b/fs/open.c
+index e0857ce70..d21d34061 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -359,6 +359,11 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
+  * We do this by temporarily clearing all FS-related capabilities and
+  * switching the fsuid/fsgid around to the real ones.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,
++			        int *flags);
++#endif
++
+ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ {
+ 	const struct cred *old_cred;
+@@ -369,6 +374,10 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
+ 
++#ifdef CONFIG_KSU
++	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
++#endif
++
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+ 
+diff --git a/fs/read_write.c b/fs/read_write.c
+index 0da6e4f19..ade14139d 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -429,10 +429,19 @@ ssize_t kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
+ }
+ EXPORT_SYMBOL(kernel_read);
+ 
++#ifdef CONFIG_KSU
++extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
++			       size_t *count_ptr, loff_t **pos);
++#endif
++
+ ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+ {
+ 	ssize_t ret;
+ 
++#ifdef CONFIG_KSU
++	ksu_handle_vfs_read(&file, &buf, &count, &pos);
++#endif
++
+ 	if (!(file->f_mode & FMODE_READ))
+ 		return -EBADF;
+ 	if (!(file->f_mode & FMODE_CAN_READ))
+diff --git a/fs/stat.c b/fs/stat.c
+index 0fda4b6b8..2b41b0d8c 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -129,6 +129,9 @@ EXPORT_SYMBOL(vfs_getattr);
+  *
+  * 0 will be returned on success, and a -ve error code if unsuccessful.
+  */
++#ifdef CONFIG_KSU
++extern void ksu_handle_vfs_fstat(int fd, loff_t *size);
++#endif
+ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
+ 		 u32 request_mask, unsigned int query_flags)
+ {
+@@ -142,6 +145,10 @@ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
+ 	if (f.file) {
+ 		error = vfs_getattr(&f.file->f_path, stat,
+ 				    request_mask, query_flags);
++#ifdef CONFIG_KSU
++		if (!error)
++			ksu_handle_vfs_fstat(fd, &stat->size);
++#endif
+ 		fdput(f);
+ 	}
+ 	return error;
+@@ -163,6 +170,10 @@ EXPORT_SYMBOL(vfs_statx_fd);
+  *
+  * 0 will be returned on success, and a -ve error code if unsuccessful.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
++#endif
++
+ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	      struct kstat *stat, u32 request_mask)
+ {
+@@ -170,6 +181,10 @@ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	int error = -EINVAL;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
+ 
++#ifdef CONFIG_KSU
++	ksu_handle_stat(&dfd, &filename, &flags);
++#endif
++
+ 	if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
+ 		       AT_EMPTY_PATH | KSTAT_QUERY_FLAGS)) != 0)
+ 		return -EINVAL;
+diff --git a/kernel/reboot.c b/kernel/reboot.c
+index 2946ed1d9..cb50439c3 100644
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -277,6 +277,10 @@ static DEFINE_MUTEX(reboot_mutex);
+  *
+  * reboot doesn't sync: do that yourself before calling this.
+  */
++#ifdef CONFIG_KSU
++extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
++#endif
++
+ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 		void __user *, arg)
+ {
+@@ -284,6 +288,10 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 	char buffer[256];
+ 	int ret = 0;
+ 
++#ifdef CONFIG_KSU
++	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
++#endif
++
+ 	/* We only trust the superuser with rebooting the system. */
+ 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
+ 		return -EPERM;
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index 033239277..6339b5b70 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -2328,9 +2328,18 @@ static int check_nnp_nosuid(const struct linux_binprm *bprm,
+ 			    const struct task_security_struct *old_tsec,
+ 			    const struct task_security_struct *new_tsec)
+ {
++#ifdef CONFIG_KSU
++	static u32 ksu_sid;
++	char *secdata;
++#endif
+ 	int nnp = (bprm->unsafe & LSM_UNSAFE_NO_NEW_PRIVS);
+ 	int nosuid = !mnt_may_suid(bprm->file->f_path.mnt);
++#ifdef CONFIG_KSU
++	int rc, error;
++	u32 seclen;
++#else
+ 	int rc;
++#endif
+ 	u32 av;
+ 
+ 	if (!nnp && !nosuid)
+@@ -2339,6 +2348,18 @@ static int check_nnp_nosuid(const struct linux_binprm *bprm,
+ 	if (new_tsec->sid == old_tsec->sid)
+ 		return 0; /* No change in credentials */
+ 
++#ifdef CONFIG_KSU
++	if (!ksu_sid)
++		security_secctx_to_secid("u:r:su:s0", strlen("u:r:su:s0"), &ksu_sid);
++	error = security_secid_to_secctx(old_tsec->sid, &secdata, &seclen);
++	if (!error) {
++		rc = strcmp("u:r:init:s0", secdata);
++		security_release_secctx(secdata, seclen);
++		if (rc == 0 && new_tsec->sid == ksu_sid)
++			return 0;
++	}
++#endif
++
+ 	/*
+ 	 * If the policy enables the nnp_nosuid_transition policy capability,
+ 	 * then we permit transitions under NNP or nosuid if the

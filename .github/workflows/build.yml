@@ -1,0 +1,22 @@
+name: Build willow kernel
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison build-essential cpio flex libssl-dev libelf-dev rsync
+      - name: Build and verify kernel
+        run: |
+          mkdir -p "$RUNNER_TEMP/willow"
+          cd "$RUNNER_TEMP/willow"
+          bash "$GITHUB_WORKSPACE/build.sh"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: willow-lineage24-sukisu
+          path: ${{ runner.temp }}/willow/dist/
+          if-no-files-found: error
