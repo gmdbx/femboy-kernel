@@ -1,0 +1,15 @@
+name: Publish willow update
+on: push
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gunzip boot-sukisu.img.gz
+          sha256sum -c SHA256SUMS
+          gh release create willow-24.0-2 boot-sukisu.img SHA256SUMS --target b6bd3f3f74e31c8c6ab823124f2c6af629859d30 --prerelease --title 'femboy kernel by @hryyj · willow · LineageOS 24.0' --notes 'Образ для fastboot на основе предоставленного boot.img. Управление штатными частотами CPU и GPU через менеджер ядра с root. Профили и разгон удалены. На телефоне не проверено.'
