@@ -18,135 +18,6 @@ index 4a067525b..d9d5779bf 100644
  obj-$(CONFIG_GNSS)		+= gnss/
 +
 +obj-$(CONFIG_KSU) += kernelsu/
-diff --git a/drivers/clk/qcom/gpucc-trinket.c b/drivers/clk/qcom/gpucc-trinket.c
-index e07d4a9e3..4c88e2fb2 100644
---- a/drivers/clk/qcom/gpucc-trinket.c
-+++ b/drivers/clk/qcom/gpucc-trinket.c
-@@ -195,6 +195,7 @@ static const struct freq_tbl ftbl_gpu_cc_gx_gfx3d_clk_src[] = {
- 	F(820000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
- 	F(900000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
- 	F(950000000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
-+	F(979200000, P_GPU_CC_PLL0_OUT_AUX2, 2, 0, 0),
- 	{ }
- };
- 
-@@ -220,7 +221,7 @@ static struct clk_rcg2 gpu_cc_gx_gfx3d_clk_src = {
- 			[VDD_NOMINAL] = 745000000,
- 			[VDD_NOMINAL_L1] = 820000000,
- 			[VDD_HIGH] = 900000000,
--			[VDD_HIGH_L1] = 950000000},
-+			[VDD_HIGH_L1] = 979200000},
- 	},
- };
- 
-diff --git a/drivers/gpu/msm/kgsl_pwrctrl.c b/drivers/gpu/msm/kgsl_pwrctrl.c
-index 54d56ddbe..5fdd5c5ad 100644
---- a/drivers/gpu/msm/kgsl_pwrctrl.c
-+++ b/drivers/gpu/msm/kgsl_pwrctrl.c
-@@ -36,6 +36,9 @@
- #define KGSL_PWRFLAGS_IRQ_ON   3
- #define KGSL_PWRFLAGS_NAP_OFF  5
- 
-+#define WILLOW_GPU_STOCK_HZ 950000000U
-+#define WILLOW_GPU_OC_HZ    979200000U
-+
- #define UPDATE_BUSY_VAL		1000000
- 
- /* Number of jiffies for a full thermal cycle */
-@@ -264,7 +267,8 @@ int kgsl_clk_set_rate(struct kgsl_device *device,
- 	else
- 		/* Linux clock driver scales GPU freq */
- 		ret = kgsl_pwrctrl_clk_set_rate(pwr->grp_clks[0],
--			pl->gpu_freq, clocks[0]);
-+			pwr->willow_gpu_oc && !pwrlevel ? WILLOW_GPU_OC_HZ : pl->gpu_freq,
-+			clocks[0]);
- 
- 	if (ret)
- 		KGSL_PWR_ERR(device, "GPU clk freq set failure: %d\n", ret);
-@@ -933,6 +937,8 @@ static ssize_t kgsl_pwrctrl_gpuclk_show(struct device *dev,
- 	if (device == NULL)
- 		return 0;
- 	pwr = &device->pwrctrl;
-+	if (READ_ONCE(pwr->willow_gpu_oc) && !READ_ONCE(pwr->active_pwrlevel))
-+		return scnprintf(buf, PAGE_SIZE, "%lu\n", clk_get_rate(pwr->grp_clks[0]));
- 	return snprintf(buf, PAGE_SIZE, "%ld\n", kgsl_pwrctrl_active_freq(pwr));
- }
- 
-@@ -1563,6 +1569,54 @@ static ssize_t kgsl_pwrctrl_pwrscale_show(struct device *dev,
- 	return snprintf(buf, PAGE_SIZE, "%u\n", psc->enabled);
- }
- 
-+/* Keep the original governor and cooling table indices. Only the top
-+ * hardware clock changes when the owner explicitly enables overclocking.
-+ */
-+static ssize_t gpu_oc_show(struct device *dev, struct device_attribute *attr,
-+                           char *buf)
-+{
-+	struct kgsl_device *device = kgsl_device_from_dev(dev);
-+
-+	if (!device)
-+		return -ENODEV;
-+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(device->pwrctrl.willow_gpu_oc));
-+}
-+
-+static ssize_t gpu_oc_store(struct device *dev, struct device_attribute *attr,
-+                            const char *buf, size_t count)
-+{
-+	struct kgsl_device *device = kgsl_device_from_dev(dev);
-+	struct kgsl_pwrctrl *pwr;
-+	bool enable, previous;
-+	int ret = kstrtobool(buf, &enable);
-+
-+	if (ret)
-+		return ret;
-+	if (!device)
-+		return -ENODEV;
-+	pwr = &device->pwrctrl;
-+	mutex_lock(&device->mutex);
-+	if (gmu_core_gpmu_isenabled(device) || !pwr->grp_clks[0] ||
-+	    abs((long)pwr->pwrlevels[0].gpu_freq - WILLOW_GPU_STOCK_HZ) > 10000 ||
-+	    abs(clk_round_rate(pwr->grp_clks[0], WILLOW_GPU_OC_HZ) - (long)WILLOW_GPU_OC_HZ) > 10000) {
-+		ret = -EOPNOTSUPP;
-+		goto out;
-+	}
-+	previous = pwr->willow_gpu_oc;
-+	pwr->willow_gpu_oc = enable;
-+	if (previous != enable && pwr->active_pwrlevel == 0 &&
-+	    (test_bit(KGSL_PWRFLAGS_CLK_ON, &pwr->power_flags) ||
-+	     device->state == KGSL_STATE_NAP)) {
-+		ret = kgsl_clk_set_rate(device, 0);
-+		if (ret)
-+			pwr->willow_gpu_oc = previous;
-+	}
-+out:
-+	mutex_unlock(&device->mutex);
-+	return ret ? ret : count;
-+}
-+static DEVICE_ATTR(gpu_oc, 0600, gpu_oc_show, gpu_oc_store);
-+
- static DEVICE_ATTR(temp, 0444, kgsl_pwrctrl_temp_show, NULL);
- static DEVICE_ATTR(gpuclk, 0644, kgsl_pwrctrl_gpuclk_show,
- 	kgsl_pwrctrl_gpuclk_store);
-@@ -1631,6 +1685,7 @@ static DEVICE_ATTR(pwrscale, 0644,
- 
- static const struct attribute *pwrctrl_attr_list[] = {
- 	&dev_attr_gpuclk.attr,
-+	&dev_attr_gpu_oc.attr,
- 	&dev_attr_max_gpuclk.attr,
- 	&dev_attr_idle_timer.attr,
- 	&dev_attr_gpubusy.attr,
-diff --git a/drivers/gpu/msm/kgsl_pwrctrl.h b/drivers/gpu/msm/kgsl_pwrctrl.h
-index 526fa2acc..2f629a4c5 100644
---- a/drivers/gpu/msm/kgsl_pwrctrl.h
-+++ b/drivers/gpu/msm/kgsl_pwrctrl.h
-@@ -184,6 +184,7 @@ struct kgsl_regulator {
-  */
- 
- struct kgsl_pwrctrl {
-+	bool willow_gpu_oc;
- 	int interrupt_num;
- 	struct clk *grp_clks[KGSL_MAX_CLKS];
- 	struct clk *gpu_bimc_int_clk;
 diff --git a/drivers/input/input.c b/drivers/input/input.c
 index 85e9c9649..bc6fa610e 100644
 --- a/drivers/input/input.c
@@ -363,6 +234,19 @@ index 0fda4b6b8..2b41b0d8c 100644
  	if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
  		       AT_EMPTY_PATH | KSTAT_QUERY_FLAGS)) != 0)
  		return -EINVAL;
+diff --git a/init/version.c b/init/version.c
+index 5606341e9..c852dc66a 100644
+--- a/init/version.c
++++ b/init/version.c
+@@ -27,7 +27,7 @@ struct uts_namespace init_uts_ns = {
+ 	.name = {
+ 		.sysname	= UTS_SYSNAME,
+ 		.nodename	= UTS_NODENAME,
+-		.release	= UTS_RELEASE,
++		.release	= UTS_RELEASE " femboy kernel by @hryyj",
+ 		.version	= UTS_VERSION,
+ 		.machine	= UTS_MACHINE,
+ 		.domainname	= UTS_DOMAINNAME,
 diff --git a/kernel/reboot.c b/kernel/reboot.c
 index 2946ed1d9..cb50439c3 100644
 --- a/kernel/reboot.c

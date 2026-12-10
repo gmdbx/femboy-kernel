@@ -28,7 +28,7 @@ kmake() {
 }
 kmake vendor/trinket-perf_defconfig vendor/xiaomi-trinket.config vendor/ginkgo.config
 scripts/config --file "$build/out/.config" -e KSU -d KSU_FEATURE_ADBROOT -d KSU_SUSFS -d KPM \
-  -d DEBUG_INFO -e IR_MSM_GENI -e RMNET_PERF -e RMNET_SHS
+  -d LOCALVERSION_AUTO -e CPU_FREQ_GOV_USERSPACE -d DEBUG_INFO -e IR_MSM_GENI -e RMNET_PERF -e RMNET_SHS
 kmake olddefconfig
 for key in KSU MACH_XIAOMI_C3J NFC_NQ IR_MSM_GENI RMNET_PERF RMNET_SHS; do
   grep -qx "CONFIG_${key}=y" "$build/out/.config"
@@ -41,5 +41,4 @@ gzip -t ak/Image.gz
 grep -qw kernelsu_init out/System.map
 cp "$project/anykernel.sh" ak/anykernel.sh
 (cd ak && zip -qr9 "$build/dist/willow-lineage24-sukisu.zip" META-INF tools LICENSE anykernel.sh Image.gz)
-cp "$project/willow-profile.sh" dist/
-(cd dist && sha256sum willow-lineage24-sukisu.zip willow-profile.sh > SHA256SUMS)
+(cd dist && sha256sum willow-lineage24-sukisu.zip > SHA256SUMS)
