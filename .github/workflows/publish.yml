@@ -1,0 +1,16 @@
+name: Publish willow boot image
+on: push
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gunzip boot-sukisu.img.gz
+          echo 'ec900d9a9e39ed5d60e1afed1202e9f95c3c817a27abfbad419da0c52cefc53f  boot-sukisu.img' | sha256sum -c
+          gh release upload willow-24.0-1 boot-sukisu.img
+          gh release edit willow-24.0-1 --draft=false --prerelease
