@@ -1,0 +1,15 @@
+name: Publish willow update
+on: push
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gunzip boot-pixelos-sukisu.img.gz
+          sha256sum -c SHA256SUMS
+          gh release create pixelos-17-20261208-2155 boot-pixelos-sukisu.img SHA256SUMS --target b6bd3f3f74e31c8c6ab823124f2c6af629859d30 --prerelease --title 'femboy kernel by @hryyj · willow · PixelOS 17 · 20261208-2155' --notes 'Для Redmi Note 8T, PixelOS_ginkgo-17.0-20261208-2155. Ядро SukiSU Ultra из willow-24.0-2, ramdisk и DTB PixelOS. Загрузка на телефоне не проверена.'
